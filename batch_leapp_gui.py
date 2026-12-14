@@ -161,6 +161,7 @@ class BatchLeappGUI:
 
         self._apply_theme()
         self._build()
+        self._set_window_icon()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._drain)
 
@@ -228,6 +229,19 @@ class BatchLeappGUI:
             return img
         except Exception:
             return None
+
+    def _set_window_icon(self):
+        """Show the batch-leapp icon in the title bar and taskbar instead of Tk's
+        feather. A Mac takes it from the app bundle, so nothing is set there."""
+        try:
+            if sys.platform == "win32":
+                icon = (sys.executable if getattr(sys, "frozen", False)
+                        else Path(__file__).with_name("batch-leapp.ico"))
+                self.root.iconbitmap(default=str(icon))
+            elif sys.platform != "darwin" and getattr(self, "_logo_img", None):
+                self.root.iconphoto(True, self._logo_img)
+        except tk.TclError:
+            pass                      # the feather stays; the app works the same
 
     # ---- layout ----------------------------------------------------------
     def _build(self):
