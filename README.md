@@ -32,7 +32,7 @@ Prebuilt apps — no Python required:
 | 🍎 macOS (Apple Silicon) | [Batch LEAPP.app](https://github.com/abrignoni/batch-leapp/releases/latest/download/Batch-LEAPP-macos-arm64.zip) | [batch-leapp](https://github.com/abrignoni/batch-leapp/releases/latest/download/batch-leapp-macos-arm64.tar.gz) |
 | 🪟 Windows (x64) | [Batch LEAPP.exe + CLI](https://github.com/abrignoni/batch-leapp/releases/latest/download/Batch-LEAPP-windows-x64.zip) | — |
 
-First launch is unsigned — see [first-run notes](#signing--first-run-warnings). Prefer to run from source or build your own? See [Usage](#usage) and [Building standalone binaries](#building-standalone-binaries).
+The Windows binaries are signed and the macOS ones are not: see [first-run notes](#signing--first-run-warnings). Prefer to run from source or build your own? See [Usage](#usage) and [Building standalone binaries](#building-standalone-binaries).
 
 ---
 
@@ -225,10 +225,10 @@ build_windows.bat cli     :: just the CLI .exe
 
 ### Signing & first-run warnings
 
-The binaries are **unsigned** (notarizing/signing needs a paid Apple Developer ID or a Windows code-signing certificate). They run fine on the machine that built them; when shared:
+The Windows release binaries are **code signed** as Alexis Brignoni (earlier releases are not). The macOS binaries are **unsigned** (notarizing/signing needs a paid Apple Developer ID). They run fine on the machine that built them; when shared:
 
 - **macOS** — Gatekeeper says "Apple cannot check it for malicious software." Right-click → **Open** once, or run `xattr -dr com.apple.quarantine "Batch LEAPP.app"`.
-- **Windows** — SmartScreen shows "Windows protected your PC." Click **More info → Run anyway**.
+- **Windows** — SmartScreen may still show "Windows protected your PC." Click **More info → Run anyway**.
 
 > **The quarantine flag.** Anything downloaded from the internet — a GitHub Actions artifact or Release asset, a browser download, email, or AirDrop — gets macOS's `com.apple.quarantine` extended attribute. That attribute is what triggers the Gatekeeper prompt above; it is **not** set on binaries you built locally, which is why those open without complaint. To clear it for a downloaded build, right-click → **Open** once, or strip it from the Terminal:
 > ```bash
@@ -236,7 +236,7 @@ The binaries are **unsigned** (notarizing/signing needs a paid Apple Developer I
 > ```
 > Windows has an equivalent "Mark of the Web" — right-click the file → **Properties** → tick **Unblock**, or just **More info → Run anyway** at the SmartScreen prompt.
 
-If you have signing certificates, add the `codesign`/`signtool` step to the build scripts and I can wire it in.
+The release workflow signs the Windows binaries with Azure Artifact Signing. A Mac build needs an Apple Developer ID to be signed.
 
 ### Automated builds (GitHub Actions)
 
@@ -248,7 +248,7 @@ If you have signing certificates, add the `codesign`/`signtool` step to the buil
   git tag v1.0.0 && git push origin v1.0.0
   ```
 
-Artifacts produced: `Batch-LEAPP-macos-arm64.zip` (the `.app`), `batch-leapp-macos-arm64.tar.gz` (the CLI), and `Batch-LEAPP-windows-x64.zip` (GUI + CLI `.exe`). They're still unsigned — the same first-run steps apply. Apple Silicon covers every Mac since 2020; Intel macOS builds were dropped.
+Artifacts produced: `Batch-LEAPP-macos-arm64.zip` (the `.app`), `batch-leapp-macos-arm64.tar.gz` (the CLI), and `Batch-LEAPP-windows-x64.zip` (GUI + CLI `.exe`). The Windows zip is signed before it is attached; the macOS ones are still unsigned, so the macOS first-run steps apply. Apple Silicon covers every Mac since 2020; Intel macOS builds were dropped.
 
 ---
 

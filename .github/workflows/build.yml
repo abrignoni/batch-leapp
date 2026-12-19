@@ -3,6 +3,9 @@ name: Build binaries
 # Build the GUI app and CLI binary for macOS (Apple Silicon + Intel) and
 # Windows. Run manually from the Actions tab, or push a version tag (v*) to
 # also attach the binaries to a GitHub Release.
+#
+# The Windows zip is attached only after sign-windows has signed both .exe files
+# with Azure Artifact Signing and check-windows has checked and run them as signed.
 on:
   workflow_dispatch:
   push:
@@ -47,6 +50,13 @@ jobs:
     name: Windows (x64)
     runs-on: windows-latest
     steps:
+      # A tag must not ship an unsigned Windows build.
+      - name: Refuse an unsigned release
+        if: startsWith(github.ref, 'refs/tags/') && vars.AZURE_SIGNING_ACCOUNT == ''
+        shell: bash
+        run: |
+          echo "::error::AZURE_SIGNING_ACCOUNT is not set; a release must be signed on Windows"
+          exit 1
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
@@ -61,10 +71,156 @@ jobs:
         run: Compress-Archive -Path "dist/Batch LEAPP.exe","dist/batch-leapp.exe" -DestinationPath "Batch-LEAPP-windows-x64.zip"
       - uses: actions/upload-artifact@v5
         with:
-          name: windows-x64
+          name: unsigned-windows-x64
           path: Batch-LEAPP-windows-x64.zip
+
+  # Signs both executables in the Windows zip. It checks out no code and runs nothing that
+  # was built: it holds the sign-in, which Azure gives only to this repository's `signing`
+  # environment, and the environment admits only main and v* tags. The actions are pinned
+  # to commits, since a tag can be moved to other code.
+  sign-windows:
+    name: Sign Windows
+    needs: windows
+    if: vars.AZURE_SIGNING_ACCOUNT != ''
+    runs-on: windows-latest
+    environment: signing
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Collect the unsigned zip
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: unsigned-windows-x64
+          path: zips
+
+      - name: Unpack it
+        run: |
+          7z l -slt zips/Batch-LEAPP-windows-x64.zip | grep '^Path = ' | sed 1d | sort > members.txt
+          cat members.txt
+          7z x -bd -o"programs" zips/Batch-LEAPP-windows-x64.zip > /dev/null
+
+      - name: Sign in to Azure
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906  # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # The certificate lasts three days. The timestamp keeps the signature good after that.
+      - name: Sign both executables
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82  # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\programs\Batch LEAPP.exe
+            ${{ github.workspace }}\programs\batch-leapp.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+
+      - name: Put them back in the zip
+        run: |
+          rm zips/Batch-LEAPP-windows-x64.zip
+          (cd programs && 7z a -bd ../zips/Batch-LEAPP-windows-x64.zip "Batch LEAPP.exe" batch-leapp.exe > /dev/null)
+          7z l -slt zips/Batch-LEAPP-windows-x64.zip | grep '^Path = ' | sed 1d | sort | diff members.txt - \
+            || { echo "::error::the zip came back with other members"; exit 1; }
+
+      - name: Upload the signed zip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: signed-windows-x64
+          path: zips/Batch-LEAPP-windows-x64.zip
+          if-no-files-found: error
+
+  # Signing appends to each executable, and a one-file executable finds its own archive by
+  # reading back from its end. So the signed executables are checked before the zip ships:
+  # the signature, the command line tool run as signed, and the window's bundled archive
+  # read back member by member against the unsigned build (the window has no
+  # non-interactive mode to run).
+  check-windows:
+    name: Check signed Windows
+    needs: sign-windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip pyinstaller
+      - name: Fetch the zip, before and after signing
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: unsigned-windows-x64
+          path: check/unsigned
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: signed-windows-x64
+          path: check/signed
+      - name: Unpack both
+        run: |
+          for kind in unsigned signed; do
+            7z x -bd -o"check/$kind/x" "check/$kind/Batch-LEAPP-windows-x64.zip" > /dev/null
+            (cd "check/$kind/x" && find . -type f | sort) > "check/$kind.files"
+          done
+          diff check/unsigned.files check/signed.files || { echo "::error::signing changed the zip's files"; exit 1; }
+
+      - name: Check both are signed by Alexis Brignoni, with a timestamp
+        shell: powershell
+        run: |
+          $exes = @(Get-ChildItem -Filter *.exe -LiteralPath check/signed/x)
+          if ($exes.Count -ne 2) { Write-Error "expected 2 executables, found $($exes.Count)"; exit 1 }
+          $bad = 0
+          foreach ($e in $exes) {
+            $s = Get-AuthenticodeSignature -LiteralPath $e.FullName
+            $signer = [string]$s.SignerCertificate.Subject
+            $stamped = [bool]$s.TimeStamperCertificate
+            "{0}  status={1}  signer={2}  timestamped={3}" -f $e.Name, $s.Status, $signer, $stamped
+            if ($s.Status -ne 'Valid' -or $signer -notmatch '(^|, )CN=Alexis Brignoni(,|$)' -or -not $stamped) { $bad++ }
+          }
+          if ($bad) { Write-Error "$bad executable(s) not validly signed and timestamped by Alexis Brignoni"; exit 1 }
+
+      - name: Run the signed command line tool
+        run: |
+          mkdir -p check/in check/out
+          for kind in unsigned signed; do
+            "check/$kind/x/batch-leapp.exe" --help > "check/$kind.help" || { echo "::error::$kind --help failed"; exit 1; }
+            "check/$kind/x/batch-leapp.exe" check/in check/out --dry-run --no-hash > "check/$kind.dry" 2>&1 \
+              || { cat "check/$kind.dry"; echo "::error::$kind --dry-run failed"; exit 1; }
+          done
+          cat check/signed.dry
+          diff check/unsigned.help check/signed.help && diff check/unsigned.dry check/signed.dry \
+            || { echo "::error::the signed tool answers differently"; exit 1; }
+
+      - name: Read back each executable's bundled archive
+        shell: python
+        run: |
+          from PyInstaller.archive.readers import CArchiveReader
+          for exe in ("Batch LEAPP.exe", "batch-leapp.exe"):
+              before = CArchiveReader(f"check/unsigned/x/{exe}")
+              after = CArchiveReader(f"check/signed/x/{exe}")
+              assert before.toc.keys() == after.toc.keys(), exe
+              for name in before.toc:
+                  assert before.extract(name) == after.extract(name), (exe, name)
+              print(exe, len(after.toc), "members read back the same after signing")
+
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: Batch-LEAPP-windows-x64.zip
+          files: check/signed/Batch-LEAPP-windows-x64.zip
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: windows-x64
+          path: check/signed/Batch-LEAPP-windows-x64.zip
