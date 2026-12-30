@@ -46,6 +46,7 @@ The Windows binaries are signed and the macOS ones are not: see [first-run notes
 - Writes a **master `index.html`** at the root of the output directory with one row per extraction, linking the report folder, the LEAPP `index.html`, and the `_lava_data.lava` file — plus the input's SHA-256.
 - Adds a **Source dir** column showing the top-level directory each archive came from (handy for grouping by case).
 - **Keeps going on failure** — one bad archive won't stop the batch — and prints an ok/failed/invalid/skipped summary at the end.
+- **Flags artifacts that failed.** A LEAPP tool that hits an error in one artifact logs it, goes on with the rest and still exits 0. After each run batch-leapp reads the LAVA manifest and the run log, and shows `ok with errors` with the names of those artifacts, or `incomplete`. Neither changes the exit code of batch-leapp.
 - Optionally runs **multiple LEAPP processes in parallel**, and can pass **extra arguments** straight through to the tool.
 
 iLEAPP, ALEAPP, RLEAPP, VLEAPP and DLEAPP all share the same command line, `python <x>leapp.py -t <type> -i <input> -o <out>`, so the same script drives any of them. The tool is auto-detected from the script filename you pass to `--leapp` and used for labels, the per-job log filename, and the index title.
@@ -400,14 +401,16 @@ Per-zip folders are named from each zip's path **relative to** `INPUT_DIR` (e.g.
 | **Report folder** | Link to that extraction's output directory. |
 | **Report** | Link straight to the LEAPP `index.html`. Opens in a new tab. |
 | **LAVA** | Opens the `_lava_data.lava` project. Mirrors the LEAPP GUIs (see below). |
-| **Status** | `ok` / `failed` / `invalid` / `skipped` / `dry-run`, color-coded. |
+| **Status** | `ok` / `ok with errors` / `incomplete` / `failed` / `invalid` / `skipped` / `dry-run`, color-coded, with the reason under it. |
 | **SHA-256** | First 16 chars of the input archive's hash; hover for the full digest. |
 
 ### Forensic documentation (hashes & manifest)
 
 Every run writes two manifests at the root of `OUTPUT_DIR`:
 
-- **`manifest.csv`** — one row per extraction: source dir, archive path, **SHA-256**, status, `-t` type, elapsed seconds, output folder, and the relative paths to the report and `.lava`.
+- **`manifest.csv`** — one row per extraction: source dir, archive path, **SHA-256**, status, `-t` type, elapsed seconds, output folder, the relative paths to the report and `.lava`, and `problems` (the artifacts that failed, or why the run is `incomplete`).
+
+`incomplete` means the tool exited 0 but its LAVA manifest is missing, cannot be read, or does not give the run's status as `Complete`. A skipped extraction (`--skip-existing`) keeps the status `skipped`, and `problems` says what its existing report holds.
 - **`manifest.json`** — the same rows plus run metadata (tool, input/output dirs, start/finish, elapsed, counts, hash algorithm).
 
 Hashing is on by default (stream-read, so it handles huge full-file-system extractions without exhausting RAM). Disable it with `--no-hash` if you only want the reports.

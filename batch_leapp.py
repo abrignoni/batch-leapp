@@ -316,6 +316,48 @@ def locate_report_files(dest: Path):
             lavas[0] if lavas else None)
 
 
+# What a run that exited 0 is called once its own records have been read.
+OK, OK_WITH_ERRORS, INCOMPLETE = "ok", "ok with errors", "incomplete"
+LAVA_MANIFESTS = ("_lava_data.lava", "_lava_data.json")
+
+
+def check_report(dest: Path) -> tuple:
+    """Whether the run under dest says every artifact ran: (status, problems).
+
+    A LEAPP tool catches the exception of an artifact that fails, goes on with
+    the next one and exits 0, so the exit code cannot tell. The LAVA manifest
+    gives each artifact's status and the status of the whole run. The run log is
+    read too: releases before the summer of 2026 name a failed artifact only there.
+    Only dest and the folders directly in it are looked at, because deeper ones
+    hold files copied from the evidence.
+    """
+    folders = [dest, *sorted(p for p in dest.iterdir() if p.is_dir())] if dest.is_dir() else []
+    manifests = [f / name for f in folders for name in LAVA_MANIFESTS if (f / name).is_file()]
+    failed, incomplete = set(), []
+    for folder in folders:
+        failed |= batch_coverage.logged_artifact_errors(folder)
+    if not manifests:
+        incomplete.append("no LAVA manifest was found")
+    for path in manifests:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            run_status = data.get("processing_status")
+            failed |= {m.get("artifact_name") or m.get("module_name") or "(unnamed)"
+                       for m in data.get("modules") or []
+                       if m.get("module_status") == "Error"}
+        except (OSError, ValueError, AttributeError, TypeError) as ex:
+            incomplete.append(f"the LAVA manifest could not be read ({type(ex).__name__})")
+            continue
+        if run_status != "Complete":
+            incomplete.append(f"processing status: {run_status or 'not recorded'}")
+    problems = list(incomplete)
+    if failed:
+        problems.append("artifact errors: " + ", ".join(sorted(failed)))
+    if incomplete:
+        return INCOMPLETE, problems
+    return (OK_WITH_ERRORS if failed else OK), problems
+
+
 def href(target: Path, base: Path) -> str:
     """URL-quoted relative href from base to target (forward slashes)."""
     rel = target.relative_to(base).as_posix()
@@ -579,6 +621,10 @@ def write_index(output_dir: Path, entries: list, tool: str = "LEAPP",
             return f'<span class="mono missing">{html.escape(e["dest"].name)}</span>'
         return cell_link(e["dest"], output_dir, e["dest"].name, "folder")
 
+    def problems_note(e):
+        return "".join(f'<div class="problem">{html.escape(p)}</div>'
+                       for p in e.get("problems") or [])
+
     rows = []
     for e in entries:
         status = e["status"]
@@ -589,14 +635,15 @@ def write_index(output_dir: Path, entries: list, tool: str = "LEAPP",
             f'<td class="mono">{folder_cell(e)}</td>'
             f'<td>{cell_link(e["index"], output_dir, "report", "btn")}</td>'
             f'<td>{lava_cell(e)}</td>'
-            f'<td><span class="badge {status}">{html.escape(status)}</span></td>'
+            f'<td><span class="badge {status.replace(" ", "-")}">{html.escape(status)}</span>'
+            f'{problems_note(e)}</td>'
             f'<td>{hash_cell(e)}</td>'
             "</tr>"
         )
 
-    order = ["ok", "failed", "invalid", "skipped", "dry-run"]
+    order = [OK, OK_WITH_ERRORS, INCOMPLETE, "failed", "invalid", "skipped", "dry-run"]
     summary = "".join(
-        f'<span class="badge {k}">{counts[k]} {k}</span>'
+        f'<span class="badge {k.replace(" ", "-")}">{counts[k]} {k}</span>'
         for k in order if counts.get(k))
 
     coverage_btn = ""
@@ -764,6 +811,9 @@ document.addEventListener('keydown',function(e){
   .badge.ok {{ color:var(--aleapp); border-color:var(--aleapp); }}
   .badge.failed {{ color:var(--ileapp); border-color:var(--ileapp); }}
   .badge.skipped {{ color:var(--gold); border-color:var(--gold); }}
+  .badge.ok-with-errors, .badge.incomplete {{ color:#E8762D; border-color:#E8762D; }}
+  .problem {{ color:var(--muted); font-size:.78rem; margin-top:.25rem; overflow-wrap:anywhere;
+             max-width:22rem; }}
   .badge.invalid {{ color:#E8762D; border-color:#E8762D; }}
   .badge.dry-run {{ color:var(--muted); border-color:var(--border); }}
   .hash {{ color:var(--muted); cursor:help; }}
@@ -831,11 +881,13 @@ def write_manifest(output_dir: Path, entries: list, tool: str, input_dir: Path,
             "output_folder": e["dest"].name,
             "report_html": _rel_or_empty(e.get("index"), output_dir),
             "lava_file": _rel_or_empty(e.get("lava"), output_dir),
+            "problems": "; ".join(e.get("problems") or []),
         })
 
     csv_path = output_dir / "manifest.csv"
     fields = ["source_dir", "zip", "sha256", "status", "type",
-              "elapsed_seconds", "output_folder", "report_html", "lava_file"]
+              "elapsed_seconds", "output_folder", "report_html", "lava_file",
+              "problems"]
     with open(csv_path, "w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
@@ -855,6 +907,12 @@ def write_manifest(output_dir: Path, entries: list, tool: str, input_dir: Path,
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump({"run": run_meta, "extractions": rows}, f, indent=2)
     return csv_path, json_path
+
+
+def flagged_counts(result) -> str:
+    """', 1 ok with errors, 1 incomplete' for the summary line, '' when there are none."""
+    return "".join(f", {len(result[key])} {label}" for key, label in
+                   (("errors", OK_WITH_ERRORS), ("incomplete", INCOMPLETE)) if result.get(key))
 
 
 class BatchError(Exception):
@@ -912,7 +970,7 @@ def run_batch(input_dir, output_dir, leapp, *, python=None,
                                  generic_images=True)
     else:
         archives = find_archives(input_dir, exclude=[output_dir])
-    result = {"ok": [], "failed": [], "invalid": [], "skipped": [],
+    result = {"ok": [], "errors": [], "incomplete": [], "failed": [], "invalid": [], "skipped": [],
               "index": None, "manifest": None, "start": None, "end": None,
               "elapsed": 0.0, "total": len(archives), "tool": tool,
               "coverage_db": None}
@@ -970,6 +1028,7 @@ def run_batch(input_dir, output_dir, leapp, *, python=None,
             entries[dest] = {"root": root, "zip": rel.as_posix(), "dest": dest,
                              "index": idx, "lava": lava, "status": "skipped",
                              "type": t, "elapsed": None,
+                             "problems": check_report(dest)[1],
                              "sha256": sha256_file(zip_path) if do_hash else None}
             continue
 
@@ -1014,6 +1073,7 @@ def run_batch(input_dir, output_dir, leapp, *, python=None,
         idx, lava = locate_report_files(job["dest"])
         rel_str = job["rel"].as_posix()
         counter = f"[{done}/{total}]"
+        problems = []
         if res["error"] == "cancelled":
             log(f"{counter} CANCELLED {rel_str}")
             skipped.append(job["zip"])
@@ -1023,9 +1083,17 @@ def run_batch(input_dir, output_dir, leapp, *, python=None,
             failed.append((job["zip"], "timeout"))
             status = "failed"
         elif res["rc"] == 0:
-            log(f"{counter} OK       {rel_str}  ({res['elapsed']:.0f}s)")
-            succeeded.append(job["zip"])
-            status = "ok"
+            status, problems = check_report(job["dest"])
+            took = f"({res['elapsed']:.0f}s)"
+            if status == OK:
+                log(f"{counter} OK       {rel_str}  {took}")
+                succeeded.append(job["zip"])
+            else:
+                why = "; ".join(problems)
+                label = "ERRORS  " if status == OK_WITH_ERRORS else "INCOMPLETE"
+                log(f"{counter} {label} {rel_str}  {took}  {why}")
+                result["errors" if status == OK_WITH_ERRORS else "incomplete"].append(
+                    (job["zip"], why))
         else:
             hint = f", see {log_name}" if capture else ""
             log(f"{counter} FAILED   {rel_str}  (exit {res['rc']}{hint})")
@@ -1035,6 +1103,7 @@ def run_batch(input_dir, output_dir, leapp, *, python=None,
                                 "dest": job["dest"], "index": idx, "lava": lava,
                                 "status": status, "type": job.get("type"),
                                 "elapsed": res.get("elapsed"),
+                                "problems": problems,
                                 "sha256": res.get("sha256")}
 
     active = {}                     # rel_str -> monotonic start time
@@ -1128,14 +1197,14 @@ def run_batch(input_dir, output_dir, leapp, *, python=None,
 
     inv = f", {len(invalid)} invalid" if invalid else ""
     log("=" * 60)
-    log(f"Done. {len(succeeded)} ok, {len(failed)} failed{inv}, "
+    log(f"Done. {len(succeeded)} ok{flagged_counts(result)}, {len(failed)} failed{inv}, "
         f"{len(skipped)} skipped.")
     log(f"Started:  {start_dt.strftime('%Y-%m-%d %H:%M:%S')}")
     log(f"Finished: {end_dt.strftime('%Y-%m-%d %H:%M:%S')}")
     log(f"Elapsed:  {fmt_duration(elapsed)}")
-    if failed or invalid:
+    if failed or invalid or result["errors"] or result["incomplete"]:
         log("\nProblems:")
-        for zip_path, why in [*failed, *invalid]:
+        for zip_path, why in [*failed, *invalid, *result["incomplete"], *result["errors"]]:
             log(f"  - {zip_path}  ({why})")
     return result
 

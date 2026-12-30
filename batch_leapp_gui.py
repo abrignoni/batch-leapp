@@ -507,7 +507,7 @@ class BatchLeappGUI:
         n_inv = len(result.get("invalid", []))
         inv = f", {n_inv} invalid" if n_inv else ""
         self.status.configure(
-            text=f"Done — {len(result['ok'])} ok, {len(result['failed'])} "
+            text=f"Done — {len(result['ok'])} ok{core.flagged_counts(result)}, {len(result['failed'])} "
                  f"failed{inv}, {len(result['skipped'])} skipped")
         if self.last_index:
             self.open_index_btn.configure(state="normal")
@@ -556,7 +556,7 @@ class BatchLeappGUI:
         if s.startswith("Done.") or s.startswith("===") or s.startswith("Finished:") \
                 or s.startswith("Started:") or s.startswith("Elapsed:"):
             return "muted"
-        if any(k in up for k in ("FAIL", "ERROR", "TIMEOUT")):
+        if any(k in up for k in ("FAIL", "ERROR", "TIMEOUT", "INCOMPLETE")):
             return "fail"
         if " OK " in up or up.strip().startswith("OK"):
             return "ok"
