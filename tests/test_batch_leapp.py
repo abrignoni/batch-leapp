@@ -165,6 +165,14 @@ with open(os.path.join(out, "seen.json"), "w") as f:
                "xdg": os.environ.get("XDG_CONFIG_HOME"),
                "userbase": os.environ.get("PYTHONUSERBASE"),
                "stdin_tty": sys.stdin is not None and sys.stdin.isatty()}, f)
+report = os.path.join(out, "iLEAPP_Output_x")
+os.makedirs(os.path.join(report, "_HTML", "_Script_Logs"))
+manifest = os.environ.get("FAKE_MANIFEST", '{"processing_status": "Complete", "modules": []}')
+if manifest:
+    with open(os.path.join(report, "_lava_data.lava"), "w") as f:
+        f.write(manifest)
+with open(os.path.join(report, "_HTML", "_Script_Logs", "Screen_Output.html"), "w") as f:
+    f.write(os.environ.get("FAKE_LOG", ""))
 '''
 
 
@@ -240,6 +248,90 @@ class Running(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PYTHONUSERBASE": "/given/base"}):
             _, seen = self.run_batch(jobs=1)
         self.assertEqual({info["userbase"] for info in seen.values()}, {"/given/base"})
+
+
+def manifest(status="Complete", **modules):
+    return json.dumps({"processing_status": status, "modules": [
+        {"module_name": "m", "artifact_name": name, "module_status": state}
+        for name, state in modules.items()]})
+
+
+class ReportedErrors(unittest.TestCase):
+    """A tool that exits 0 is judged by the records its run left."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.inp, self.out = base / "in", base / "out"
+        self.tool = base / "tool" / "ileapp.py"
+        self.tool.parent.mkdir()
+        self.tool.write_text(FAKE_TOOL)
+        make_zip(self.inp / "phone.zip")
+
+    def run_with(self, text, log="", **kw):
+        lines = []
+        with mock.patch.dict(os.environ, {"FAKE_MANIFEST": text, "FAKE_LOG": log}):
+            result = core.run_batch(self.inp, self.out, self.tool, hashes=False,
+                                    log=lines.append, **kw)
+        entry = json.loads((self.out / "manifest.json").read_text())["extractions"][0]
+        return result, entry, "\n".join(lines)
+
+    def test_a_clean_run_is_ok(self):
+        result, entry, log = self.run_with(manifest(a="Complete", b="No files found"))
+        self.assertEqual((entry["status"], entry["problems"]), ("ok", ""))
+        self.assertEqual(len(result["ok"]), 1)
+        self.assertIn("Done. 1 ok, 0 failed", log)
+        self.assertNotIn("Problems:", log)
+
+    def test_a_failed_artifact_is_named_everywhere(self):
+        result, entry, log = self.run_with(manifest(good="Complete", zeta="Error", alpha="Error"))
+        self.assertEqual(entry["status"], "ok with errors")
+        self.assertEqual(entry["problems"], "artifact errors: alpha, zeta")
+        self.assertEqual((len(result["ok"]), len(result["errors"]), len(result["failed"])), (0, 1, 0))
+        self.assertIn("0 ok, 1 ok with errors, 0 failed", log)
+        self.assertIn("artifact errors: alpha, zeta", log)
+        index = (self.out / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<span class="badge ok-with-errors">ok with errors</span>', index)
+        self.assertIn("artifact errors: alpha, zeta", index)
+        self.assertIn("artifact errors: alpha, zeta", (self.out / "manifest.csv").read_text())
+
+    def test_an_older_release_names_the_artifact_only_in_its_log(self):
+        _, entry, _ = self.run_with(manifest(), log="Reading oldOne artifact had errors!<br>")
+        self.assertEqual((entry["status"], entry["problems"]),
+                         ("ok with errors", "artifact errors: oldOne"))
+
+    def test_a_run_that_did_not_finish_is_incomplete(self):
+        for text, reason in ((manifest("Stopped"), "processing status: Stopped"),
+                             ("{}", "processing status: not recorded"),
+                             ("", "no LAVA manifest was found"),
+                             ("[]", "the LAVA manifest could not be read (AttributeError)"),
+                             ("{cut", "the LAVA manifest could not be read (JSONDecodeError)")):
+            with self.subTest(reason):
+                result, entry, _ = self.run_with(text)
+                self.assertEqual((entry["status"], entry["problems"]), ("incomplete", reason))
+                self.assertEqual(len(result["incomplete"]), 1)
+
+    def test_an_incomplete_run_still_names_its_failed_artifacts(self):
+        _, entry, _ = self.run_with(manifest("Stopped", bad="Error"))
+        self.assertEqual(entry["problems"], "processing status: Stopped; artifact errors: bad")
+
+    def test_a_manifest_inside_the_evidence_is_not_the_runs_own(self):
+        dest = self.out / "d"
+        touch(dest / "iLEAPP_Output_x" / "_lava_data.lava", manifest().encode())
+        touch(dest / "iLEAPP_Output_x" / "data" / "_lava_data.lava", manifest(x="Error").encode())
+        self.assertEqual(core.check_report(dest), ("ok", []))
+
+    def test_a_skipped_extraction_says_what_its_report_holds(self):
+        self.run_with(manifest(bad="Error"))
+        _, entry, _ = self.run_with(manifest(), skip_existing=True)
+        self.assertEqual((entry["status"], entry["problems"]), ("skipped", "artifact errors: bad"))
+
+    def test_the_exit_code_is_unchanged(self):
+        argv = ["batch_leapp.py", str(self.inp), str(self.out), "--leapp", str(self.tool), "--no-hash"]
+        with mock.patch.dict(os.environ, {"FAKE_MANIFEST": manifest(bad="Error")}), \
+             mock.patch.object(sys, "argv", argv):
+            self.assertEqual(core.main(), 0)
 
 
 class GuiDetection(unittest.TestCase):

@@ -487,18 +487,23 @@ def _ingest_app_versions(out_con, con, extraction_id):
 _ERROR_LINE_RE = re.compile(r"Reading (\S+) artifact had errors!")
 
 
-def _scan_run_errors(out_con, extraction_id, report_dir):
-    """Record artifacts whose read crashed. The framework swallows the
+def logged_artifact_errors(report_dir):
+    """The artifacts a run's log says failed. The framework swallows the
     exception and logs 'Reading <func_key> artifact had errors!' to the
     screen-output log; no trace lands in the LAVA db."""
     log_file = report_dir / "_HTML" / "_Script_Logs" / "Screen_Output.html"
     if not log_file.is_file():
-        return
+        return set()
     try:
         text = log_file.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return
-    for key in sorted(set(_ERROR_LINE_RE.findall(text))):
+        return set()
+    return set(_ERROR_LINE_RE.findall(text))
+
+
+def _scan_run_errors(out_con, extraction_id, report_dir):
+    """Record artifacts whose read crashed."""
+    for key in sorted(logged_artifact_errors(report_dir)):
         out_con.execute("INSERT INTO artifact_errors VALUES (?,?)",
                         (extraction_id, key))
 
